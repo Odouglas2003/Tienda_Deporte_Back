@@ -1,8 +1,9 @@
 import { BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common'
 
 /**
- * Cliente de SOLO LECTURA para la API de Xubio. Únicamente pide el token, los productos y el stock:
- * nunca llama a endpoints que creen, cambien o borren cosas en Xubio, y no consulta ventas ni clientes.
+ * Cliente de SOLO LECTURA para la API de Xubio. Únicamente pide el token, los productos, el stock y la
+ * lista de precios minorista: nunca llama a endpoints que creen, cambien o borren cosas en Xubio,
+ * y no consulta ventas ni clientes.
  */
 const BASE_URL = (process.env.XUBIO_API_URL || 'https://xubio.com/API/1.1').replace(/\/+$/, '')
 // Xubio acepta como máximo 100 registros por página.
@@ -21,7 +22,15 @@ export interface XubioItem {
   barcode: string
   name: string
   stock: number
+  /** Precio en la lista minorista ("02- Lista Nezha"), con IVA. null si no tiene. */
+  price: number | null
 }
+
+/** Cómo salió la lectura de la lista de precios (si falla, el stock se actualiza igual). */
+export type XubioPriceInfo = { list: string | null; error: string | null; prices: number }
+
+// La lista que se muestra en la página: "02- Lista Nezha" (precio minorista, con IVA).
+const RETAIL_LIST = /nezha/i
 
 type Token = { value: string; expiresAt: number }
 
@@ -56,9 +65,10 @@ export class XubioClient {
   }
 
   /** Productos de Xubio con su código y su stock actual (un solo depósito). */
-  async fetchItems(onProgress?: XubioProgress): Promise<{ items: XubioItem[]; unmatchedStock: number }> {
+  async fetchItems(onProgress?: XubioProgress): Promise<{ items: XubioItem[]; unmatchedStock: number; priceInfo: XubioPriceInfo }> {
     const products = await this.getList('/ProductoVentaBean', { activo: '1' })
     const stock = await this.getStock(onProgress)
+    const { byCode: priceByCode, info: priceInfo } = await this.getRetailPrices(products)
 
     const byId = new Map<string, any>()
     const byName = new Map<string, any[]>()
@@ -90,9 +100,52 @@ export class XubioClient {
         barcode: pick(row, ['codigoBarra']) || (product ? pick(product, ['codigoBarra']) : ''),
         name: pick(row, ['nombre', 'producto.nombre']) || (product ? pick(product, ['nombre']) : ''),
         stock: Math.max(0, Math.floor(Number(pick(row, ['stock', 'cantidad'])) || 0)),
+        price: priceByCode.get(code) ?? null,
       })
     }
-    return { items, unmatchedStock }
+    return { items, unmatchedStock, priceInfo }
+  }
+
+  /**
+   * Precios de la lista minorista, por código de producto. Si no se puede leer, devuelve vacío
+   * y el motivo: el stock se actualiza igual y los precios quedan como están.
+   */
+  private async getRetailPrices(products: any[]): Promise<{ byCode: Map<string, number>; info: XubioPriceInfo }> {
+    const byCode = new Map<string, number>()
+    try {
+      const lists: any[] = await this.getList('/listaPrecioBean', { activo: '1' }, 'las listas de precios')
+      const named = lists.filter((list) => RETAIL_LIST.test(pick(list, ['nombre'])))
+      // Si hay más de una con "Nezha", la que empieza con "02".
+      const list = named.find((item) => /^\s*0?2\b/.test(pick(item, ['nombre']))) ?? named[0]
+      if (!list) return { byCode, info: { list: null, error: `No encontré la lista "02- Lista Nezha" en Xubio (hay: ${lists.map((item) => pick(item, ['nombre'])).filter(Boolean).join(', ') || 'ninguna'}).`, prices: 0 } }
+      const name = pick(list, ['nombre'])
+      let rows: any[] = Array.isArray(list.listaPrecioItem) ? list.listaPrecioItem : []
+      if (!rows.length) {
+        const id = pick(list, ['listaPrecioID', 'ID', 'id'])
+        const full = id ? await this.get(`/listaPrecioBean/${encodeURIComponent(id)}`, {}, `la lista de precios "${name}"`) : null
+        rows = Array.isArray(full?.listaPrecioItem) ? full.listaPrecioItem : []
+      }
+
+      const codeById = new Map<string, string>()
+      for (const product of products) {
+        const id = pick(product, ['productoid', 'productoId', 'ID', 'id'])
+        const code = pick(product, ['usrcode', 'usrCode', 'codigo'])
+        if (id && code) codeById.set(id, code)
+      }
+      for (const row of rows) {
+        const price = Number(row?.precio) > 0 ? Number(row.precio) : Number(row?.referencia) > 0 ? Number(row.referencia) : 0
+        if (!(price > 0)) continue
+        const id = pick(row, ['producto.ID', 'producto.id'])
+        const code = (id && codeById.get(id)) || pick(row, ['producto.codigo', 'codigo'])
+        if (code) byCode.set(code, Math.round(price * 100) / 100)
+      }
+      this.logger.log(`Xubio lista de precios "${name}": ${rows.length} filas, ${byCode.size} precios por código`)
+      return { byCode, info: { list: name, error: null, prices: byCode.size } }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Error desconocido'
+      this.logger.warn(`Xubio lista de precios: ${message}`)
+      return { byCode, info: { list: null, error: `No se pudieron leer los precios: ${message}`, prices: 0 } }
+    }
   }
 
   private async getStock(onProgress?: XubioProgress) {
@@ -146,13 +199,14 @@ export class XubioClient {
     return [...byPage.keys()].sort((a, b) => a - b).flatMap((number) => byPage.get(number) ?? [])
   }
 
-  private async getList(path: string, query: Record<string, string>) {
-    const body = await this.get(path, query, 'la lista de productos')
+  private async getList(path: string, query: Record<string, string>, what = 'la lista de productos') {
+    const body = await this.get(path, query, what)
     return Array.isArray(body) ? body : Array.isArray(body?.registros) ? body.registros : []
   }
 
   private async get(path: string, query: Record<string, string>, what: string) {
-    const url = `${BASE_URL}${path}?${new URLSearchParams(query)}`
+    const search = new URLSearchParams(query).toString()
+    const url = `${BASE_URL}${path}${search ? `?${search}` : ''}`
     let response = await this.fetchWithTimeout(url, { headers: { Authorization: `Bearer ${await this.getToken()}`, Accept: 'application/json' } }, what)
     if (response.status === 401) {
       // Puede ser un acceso vencido: pedimos uno nuevo y probamos una vez más.

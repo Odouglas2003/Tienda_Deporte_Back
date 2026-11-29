@@ -306,6 +306,9 @@ model XubioConnection {
   secretEnc   String
   clientHint  String    @default("")
   autoSync    Boolean   @default(false)
+  /// Copiar también el precio minorista ("02- Lista Nezha") y el nombre desde Xubio.
+  syncPrices  Boolean   @default(false)
+  syncNames   Boolean   @default(false)
   lastSyncAt  DateTime?
   lastResult  Json?
   lastError   String?

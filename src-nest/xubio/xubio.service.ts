@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client'
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'crypto'
 import { PrismaService } from '../prisma.service'
 import { classifyProduct, foldText, isNotAProduct } from '../products/product-types'
-import { XubioClient, type XubioItem, type XubioProgress } from './xubio-client'
+import { XubioClient, type XubioItem, type XubioPriceInfo, type XubioProgress } from './xubio-client'
 
 // Leer todo Xubio tarda unos 11 minutos: una vez por hora alcanza y no lo sobrecarga.
 const AUTO_SYNC_MS = 60 * 60_000
@@ -38,6 +38,15 @@ type Plan = {
     unreadable: number
     /** Unidades vendidas en la tienda que Xubio todavía no descontó (se restan del stock de Xubio). */
     pendingWebSales: number
+    /** Productos cuyo precio minorista o nombre es distinto en Xubio. */
+    priceChanges: number
+    nameChanges: number
+    /** Lista de precios usada ("02- Lista Nezha") o por qué no se pudo leer. */
+    priceList: string | null
+    priceListError: string | null
+    /** Si esta vez se aplicaron (los interruptores están prendidos). */
+    pricesApplied: boolean
+    namesApplied: boolean
   }
   changes: Change[]
   xubioNotOnWebSample: string[]
@@ -47,9 +56,11 @@ type Plan = {
     notInXubio: Array<{ product: string; variant: string; sku: string }>
     xubioNotOnWeb: Array<{ code: string; name: string; stock: number; variants: number }>
     blocked: Array<{ product: string; sku: string; xubioStock: number }>
+    prices: Array<{ product: string; sku: string; before: number; after: number }>
+    names: Array<{ sku: string; before: string; after: string }>
   }
-  /** Por producto: variantes con el stock nuevo, para aplicar. */
-  updates: Map<string, { updatedAt: Date; variants: any[] | null; stock: number }>
+  /** Por producto: lo que hay que escribir (stock, talles, y precio/nombre si están prendidos). */
+  updates: Map<string, { updatedAt: Date; variants: any[] | null; stock: number; priceRetail?: number; name?: string }>
   /** Lo que hay que recordar para la próxima vuelta (se guarda solo al actualizar). */
   memory: XubioMemory
 }
@@ -80,7 +91,7 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
   private job: Job | null = null
   /** Productos de Xubio que no están en la web, de la última lectura (para poder agregarlos). */
   private notOnWeb = new Map<string, NotOnWebGroup>()
-  private cache?: { at: number; key: string; data: { items: XubioItem[]; unmatchedStock: number } }
+  private cache?: { at: number; key: string; data: { items: XubioItem[]; unmatchedStock: number; priceInfo?: XubioPriceInfo } }
   private client?: { key: string; instance: XubioClient }
 
   constructor(private readonly prisma: PrismaService) {}
@@ -103,6 +114,8 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
       connected: true,
       clientHint: connection.clientHint,
       autoSync: connection.autoSync,
+      syncPrices: connection.syncPrices,
+      syncNames: connection.syncNames,
       lastSyncAt: connection.lastSyncAt,
       lastResult: connection.lastResult,
       lastError: connection.lastError,
@@ -175,6 +188,23 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     return job
   }
 
+  /** Prende o apaga copiar desde Xubio el precio minorista ("02- Lista Nezha") y el nombre. */
+  async setOptions(body: any) {
+    const data: { syncPrices?: boolean; syncNames?: boolean } = {}
+    if (typeof body?.syncPrices === 'boolean') data.syncPrices = body.syncPrices
+    if (typeof body?.syncNames === 'boolean') data.syncNames = body.syncNames
+    if (!Object.keys(data).length) throw new BadRequestException('Falta indicar qué se prende o se apaga.')
+    const connection = await this.prisma.xubioConnection.findUnique({ where: { id: 'main' } })
+    if (!connection) throw new NotFoundException('Primero conectá Xubio.')
+    await this.prisma.xubioConnection.update({ where: { id: 'main' }, data })
+    const said = [
+      data.syncPrices === undefined ? '' : `precio minorista ${data.syncPrices ? 'activado' : 'pausado'}`,
+      data.syncNames === undefined ? '' : `nombres ${data.syncNames ? 'activado' : 'pausado'}`,
+    ].filter(Boolean).join(', ')
+    await this.log(`Xubio: ${said}`, data)
+    return this.status()
+  }
+
   /**
    * Agrega a la página productos que están en Xubio y no en la web. Solo se puede con los de la última lectura:
    * entran con el nombre, el código y el stock de Xubio, sin precio ("Consultar precio") y sin foto.
@@ -223,14 +253,17 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     })
     // Un solo código: producto simple. Varios (talles/colores): un producto con sus variantes, como el resto de la tienda.
     const variants = group.items.length > 1
-      ? group.items.map((item) => ({ sku: item.code, codes: item.barcode && item.barcode !== item.code ? [item.barcode] : [], color: item.color, size: item.size, gender: '', image: '', stock: item.stock, priceRetail: 0, priceWholesale: 0 }))
+      ? group.items.map((item) => ({ sku: item.code, codes: item.barcode && item.barcode !== item.code ? [item.barcode] : [], color: item.color, size: item.size, gender: '', image: '', stock: item.stock, priceRetail: item.price && item.price > 0 ? item.price : 0, priceWholesale: 0 }))
       : []
     const stock = group.items.reduce((total, item) => total + item.stock, 0)
+    // Entra con el precio de la "02- Lista Nezha" si lo tiene (el más bajo de sus talles); si no, "Consultar precio".
+    const prices = group.items.map((item) => item.price ?? 0).filter((price) => price > 0)
+    const groupPrice = prices.length ? Math.min(...prices) : 0
     const colors = [...new Set(variants.map((variant) => variant.color).filter(Boolean))]
     const sizes = [...new Set(variants.map((variant) => variant.size).filter(Boolean))]
     try {
       await this.prisma.product.create({
-        data: { name, sku, category, categories: [category], priceRetail: 0, priceWholesale: 0, stock, images: [], tags: [], colors, sizes, variants: variants as Prisma.InputJsonValue, active },
+        data: { name, sku, category, categories: [category], priceRetail: groupPrice, priceWholesale: 0, stock, images: [], tags: [], colors, sizes, variants: variants as Prisma.InputJsonValue, active },
       })
     } catch {
       return { ok: false, reason: 'No se pudo crear. Probá de nuevo.' }
@@ -284,6 +317,8 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     for (const [id, update] of plan.updates) {
       const data: Prisma.ProductUpdateManyMutationInput = { stock: update.stock }
       if (update.variants) data.variants = update.variants as Prisma.InputJsonValue
+      if (update.priceRetail !== undefined) data.priceRetail = update.priceRetail
+      if (update.name !== undefined) data.name = update.name
       // Si justo se vendió o se editó el producto, no lo pisamos: se toma en la próxima vuelta.
       const changed = await this.prisma.product.updateMany({ where: { id, updatedAt: update.updatedAt, deletedAt: null }, data })
       if (changed.count) updatedProducts++
@@ -305,7 +340,7 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
 
     const result = { ...plan.summary, updatedProducts, skippedBusy, addedNew: addedNew.length, mode, at: new Date().toISOString() }
     await this.prisma.xubioConnection.updateMany({ where: { id: 'main' }, data: { lastSyncAt: new Date(), lastResult: result as Prisma.InputJsonValue, lastError: null, memory: plan.memory as unknown as Prisma.InputJsonValue } })
-    if (plan.summary.changes || mode === 'manual') await this.log('Stock actualizado desde Xubio', result)
+    if (plan.summary.changes || mode === 'manual' || (plan.summary.pricesApplied && plan.summary.priceChanges) || (plan.summary.namesApplied && plan.summary.nameChanges)) await this.log('Stock actualizado desde Xubio', result)
     return result
   }
 
@@ -344,25 +379,55 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     const { memory, pendingFor } = await this.pendingWebSales(items, products, find)
     const xubioStock = (indexes: number[]) => Math.max(0, stockOf(indexes) - pendingFor(indexes))
 
-    const summary = { xubioProducts: items.length, matched: 0, changes: 0, unchanged: 0, notInXubio: 0, xubioNotOnWeb: 0, blockedNoPrice: 0, unreadable: unmatchedStock, pendingWebSales: 0 }
+    // Precio minorista y nombre desde Xubio: siempre se muestran en la vista previa, pero solo se aplican si están prendidos.
+    const priceInfo: XubioPriceInfo = data.priceInfo ?? { list: null, error: null, prices: 0 }
+    const options = await this.prisma.xubioConnection.findUnique({ where: { id: 'main' }, select: { syncPrices: true, syncNames: true } })
+    const applyPrices = Boolean(options?.syncPrices) && priceInfo.prices > 0
+    const applyNames = Boolean(options?.syncNames)
+    const priceOf = (indexes: number[]) => {
+      for (const index of indexes) { const price = items[index].price; if (typeof price === 'number' && price > 0) return price }
+      return null
+    }
+
+    const summary = { xubioProducts: items.length, matched: 0, changes: 0, unchanged: 0, notInXubio: 0, xubioNotOnWeb: 0, blockedNoPrice: 0, unreadable: unmatchedStock, pendingWebSales: 0, priceChanges: 0, nameChanges: 0, priceList: priceInfo.list, priceListError: priceInfo.error, pricesApplied: applyPrices, namesApplied: applyNames }
     const changes: Change[] = []
     const blockedSample: string[] = []
-    const lists: Plan['lists'] = { notInXubio: [], xubioNotOnWeb: [], blocked: [] }
+    const lists: Plan['lists'] = { notInXubio: [], xubioNotOnWeb: [], blocked: [], prices: [], names: [] }
     const variantLabel = (variant: any) => [variant?.color, variant?.size].filter(Boolean).join(' · ')
     const updates: Plan['updates'] = new Map()
 
     for (const product of products) {
       const variants = Array.isArray(product.variants) ? (product.variants as any[]).map((variant) => ({ ...variant })) : []
       const productChanges: Change[] = []
+      const currentPrice = Number(product.priceRetail) || 0
       let total = 0
+      // Precio y nombre que dice Xubio para este producto (null si no tiene).
+      let newPrice: number | null = null
+      let newName = ''
+      let variantPriceChanged = false
 
       if (variants.length) {
         // Si Xubio tiene el producto entero con el mismo código que la web, ya está en la página
         // (cargado por talle): no se lo muestra como faltante, aunque su stock no se pueda repartir por talle.
-        for (const index of find([product.sku])) used.add(index)
+        const productIndexes = find([product.sku])
+        for (const index of productIndexes) used.add(index)
+        const productLevelPrice = priceOf(productIndexes)
+        const variantPrices: number[] = []
+        const variantNames = new Set<string>()
+        let matchedVariants = 0
         for (const variant of variants) {
           const indexes = find([variant?.sku, ...(Array.isArray(variant?.codes) ? variant.codes : [])])
           const before = Math.max(0, Math.floor(Number(variant?.stock) || 0))
+          // Precio del talle: el suyo en Xubio o, si no tiene código propio, el del producto entero.
+          const price = (indexes.length ? priceOf(indexes) : null) ?? productLevelPrice
+          if (price !== null) {
+            variantPrices.push(price)
+            const shown = Number(variant?.priceRetail) > 0 ? Number(variant.priceRetail) : currentPrice
+            if (Math.abs(shown - price) > 0.005) {
+              variantPriceChanged = true
+              if (applyPrices) variant.priceRetail = price
+            }
+          }
           if (!indexes.length) {
             summary.notInXubio++
             total += before
@@ -370,6 +435,8 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
             continue
           }
           indexes.forEach((index) => used.add(index))
+          variantNames.add(baseName(items[indexes[0]].name))
+          matchedVariants++
           summary.matched++
           const after = xubioStock(indexes)
           total += after
@@ -377,6 +444,11 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
           productChanges.push({ productId: product.id, product: product.name, variant: [variant?.color, variant?.size].filter(Boolean).join(' · ') || String(variant?.sku ?? ''), code: items[indexes[0]].code, before, after })
           variant.stock = after
         }
+        // El precio del producto (el que se ve en el catálogo) es el más bajo de sus talles.
+        newPrice = variantPrices.length ? Math.min(...variantPrices) : null
+        // Nombre: el de sus talles sin "(COLOR, TALLE)", solo si TODOS los talles están en Xubio y dicen lo mismo.
+        // (El código del producto entero en Xubio suele ser de un color puntual: su nombre trae ese color.)
+        newName = matchedVariants === variants.length && variantNames.size === 1 ? [...variantNames][0] : ''
       } else {
         const indexes = find([product.sku])
         if (!indexes.length) {
@@ -387,21 +459,45 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
         indexes.forEach((index) => used.add(index))
         summary.matched++
         total = xubioStock(indexes)
-        if (total === product.stock) { summary.unchanged++; continue }
-        productChanges.push({ productId: product.id, product: product.name, variant: '', code: items[indexes[0]].code, before: product.stock, after: total })
+        newPrice = priceOf(indexes)
+        newName = items[indexes[0]].name.trim()
+        if (total === product.stock) summary.unchanged++
+        else productChanges.push({ productId: product.id, product: product.name, variant: '', code: items[indexes[0]].code, before: product.stock, after: total })
       }
 
-      if (!productChanges.length) continue
-      // Sin precio también se actualiza: en la tienda sale "Consultar precio" y el pedido se rechaza hasta que tenga precio.
-      // Solo se cuentan para avisar en el panel.
-      if (!(Number(product.priceRetail) > 0) && total > 0) {
-        summary.blockedNoPrice++
-        if (blockedSample.length < 50) blockedSample.push(product.name)
-        if (lists.blocked.length < LIST_LIMIT) lists.blocked.push({ product: product.name, sku: product.sku, xubioStock: total })
+      const priceChanged = newPrice !== null && (Math.abs(newPrice - currentPrice) > 0.005 || variantPriceChanged)
+      if (priceChanged && newPrice !== null) {
+        summary.priceChanges++
+        if (lists.prices.length < LIST_LIMIT) lists.prices.push({ product: product.name, sku: product.sku, before: currentPrice, after: newPrice })
       }
-      summary.changes += productChanges.length
-      changes.push(...productChanges)
-      updates.set(product.id, { updatedAt: product.updatedAt, variants: variants.length ? variants : null, stock: total })
+      const nameChanged = Boolean(newName) && newName !== product.name.trim()
+      if (nameChanged) {
+        summary.nameChanges++
+        if (lists.names.length < LIST_LIMIT) lists.names.push({ sku: product.sku, before: product.name, after: newName })
+      }
+      const writePrice = applyPrices && priceChanged && newPrice !== null
+      const writeName = applyNames && nameChanged
+
+      if (productChanges.length) {
+        // Sin precio también se actualiza: en la tienda sale "Consultar precio" y el pedido se rechaza hasta que tenga precio.
+        // Solo se cuentan para avisar en el panel.
+        const finalPrice = writePrice ? newPrice! : currentPrice
+        if (!(finalPrice > 0) && total > 0) {
+          summary.blockedNoPrice++
+          if (blockedSample.length < 50) blockedSample.push(product.name)
+          if (lists.blocked.length < LIST_LIMIT) lists.blocked.push({ product: product.name, sku: product.sku, xubioStock: total })
+        }
+        summary.changes += productChanges.length
+        changes.push(...productChanges)
+      }
+      if (!productChanges.length && !writePrice && !writeName) continue
+      updates.set(product.id, {
+        updatedAt: product.updatedAt,
+        variants: variants.length && (productChanges.length || writePrice) ? variants : null,
+        stock: total,
+        ...(writePrice ? { priceRetail: newPrice! } : {}),
+        ...(writeName ? { name: newName } : {}),
+      })
     }
 
     const notOnWeb = items.filter((_, index) => !used.has(index))
@@ -413,6 +509,8 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     const byName = (a: { product: string }, b: { product: string }) => a.product.localeCompare(b.product, 'es')
     lists.notInXubio.sort(byName)
     lists.blocked.sort(byName)
+    lists.prices.sort(byName)
+    lists.names.sort((a, b) => a.before.localeCompare(b.before, 'es'))
     lists.xubioNotOnWeb.sort((a, b) => a.name.localeCompare(b.name, 'es'))
 
     summary.pendingWebSales = memory.pendingTotal
@@ -596,6 +694,8 @@ function similarityIndex(products: Array<{ name: string; sku: string; variants: 
 }
 
 const loose = (value: unknown) => String(value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+/** "ZAPATILLA X (NEGRO, 38)" → "ZAPATILLA X". */
+const baseName = (name: string) => name.trim().replace(/\s*\([^()]*\)\s*$/, '').trim() || name.trim()
 
 // Cifrado AES-256-GCM. La llave sale de XUBIO_ENCRYPTION_KEY o, si no está, del JWT_SECRET del servidor.
 function key() {
