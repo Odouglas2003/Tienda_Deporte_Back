@@ -6,6 +6,7 @@ import { Roles } from '../auth/auth.decorator'
 import { RolesGuard } from '../auth/roles.guard'
 import { UserRole } from '@prisma/client'
 import { ProductsService } from './products.service'
+import { uploadProductImage } from './product-images'
 
 @Controller('products')
 export class ProductsController {
@@ -57,6 +58,9 @@ export class ProductsController {
   @UseGuards(AuthGuard, RolesGuard)
   @Roles(UserRole.admin, UserRole.superAdmin)
   @Post() create(@Body() body: any) { return this.products.create(body) }
+  @UseGuards(AuthGuard, RolesGuard)
+  @Roles(UserRole.admin, UserRole.superAdmin)
+  @Post('images') uploadImage(@Body() body: any) { return uploadProductImage(body?.image) }
   @UseGuards(AuthGuard, RolesGuard)
   @Roles(UserRole.admin, UserRole.superAdmin)
   @Post('import') importCatalog(@Body() body: any) { return this.products.importCatalog(body?.rows, { mode: body?.mode, dryRun: body?.dryRun, draft: body?.draft === true, expectedVersions: body?.expectedVersions }) }
