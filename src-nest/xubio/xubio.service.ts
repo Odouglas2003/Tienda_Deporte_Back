@@ -379,11 +379,11 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     const { memory, pendingFor } = await this.pendingWebSales(items, products, find)
     const xubioStock = (indexes: number[]) => Math.max(0, stockOf(indexes) - pendingFor(indexes))
 
-    // Precio minorista y nombre desde Xubio: siempre se muestran en la vista previa, pero solo se aplican si están prendidos.
+    // Xubio manda en todo: stock, precio minorista ("02- Lista Nezha") y nombre se copian siempre.
+    // Si no se pudo leer la lista de precios, los precios quedan como están.
     const priceInfo: XubioPriceInfo = data.priceInfo ?? { list: null, error: null, prices: 0 }
-    const options = await this.prisma.xubioConnection.findUnique({ where: { id: 'main' }, select: { syncPrices: true, syncNames: true } })
-    const applyPrices = Boolean(options?.syncPrices) && priceInfo.prices > 0
-    const applyNames = Boolean(options?.syncNames)
+    const applyPrices = priceInfo.prices > 0
+    const applyNames = true
     const priceOf = (indexes: number[]) => {
       for (const index of indexes) { const price = items[index].price; if (typeof price === 'number' && price > 0) return price }
       return null
