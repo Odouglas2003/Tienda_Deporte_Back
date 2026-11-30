@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
-import { Prisma } from '@prisma/client'
+import { Prisma, Product } from '@prisma/client'
 import { PrismaService } from '../prisma.service'
 import { catalogNumber, catalogChanges, ImportOptions, ImportPlan } from './catalog-import'
 import { classifyProduct, foldText, isNotAProduct, PRODUCT_TYPES } from './product-types'
@@ -145,15 +145,40 @@ function variantGroupKey(row: any) {
 export class ProductsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  list(filters: any = {}) {
-    const where: Prisma.ProductWhereInput = { deletedAt: null }
-    if (filters.active !== undefined) where.active = filters.active === true || filters.active === 'true'
-    if (filters.category) where.OR = [{ category: String(filters.category) }, { categories: { has: String(filters.category) } }]
-    if (filters.brand) where.brand = String(filters.brand)
-    if (filters.onlyFeatured === true || filters.onlyFeatured === 'true') where.featured = true
-    if (filters.onSale === true || filters.onSale === 'true' || filters.ofertas === 'true') where.discount = { gt: 0 }
-    if (filters.search) where.AND = [{ OR: [{ name: { contains: String(filters.search), mode: 'insensitive' } }, { brand: { contains: String(filters.search), mode: 'insensitive' } }, { description: { contains: String(filters.search), mode: 'insensitive' } }] }]
-    return this.prisma.product.findMany({ where, orderBy: [{ featured: 'desc' }, { createdAt: 'desc' }], take: Number(filters.limit) > 0 ? Number(filters.limit) : undefined })
+  /**
+   * Copia en memoria del catálogo. Leer todos los productos pesa varios MB y la base cobra por lo que manda:
+   * antes de cada lista se pregunta solo si algo cambió (fecha de la última edición y cantidad, unos bytes)
+   * y se vuelve a leer todo únicamente si cambió. Así lo que se ve está siempre al día.
+   */
+  private catalog?: { version: string; products: Product[] }
+
+  private async allProducts() {
+    const stamp = await this.prisma.product.aggregate({ _max: { updatedAt: true }, _count: { _all: true } })
+    const version = `${stamp._max.updatedAt?.getTime() ?? 0}:${stamp._count._all}`
+    if (this.catalog?.version === version) return this.catalog.products
+    const products = await this.prisma.product.findMany({ where: { deletedAt: null }, orderBy: [{ featured: 'desc' }, { createdAt: 'desc' }] })
+    this.catalog = { version, products }
+    return products
+  }
+
+  async list(filters: any = {}) {
+    const flag = (value: unknown) => value === true || value === 'true'
+    const lower = (value: unknown) => String(value ?? '').toLowerCase()
+    const active = filters.active !== undefined ? flag(filters.active) : undefined
+    const category = filters.category ? String(filters.category) : ''
+    const brand = filters.brand ? String(filters.brand) : ''
+    const featured = flag(filters.onlyFeatured)
+    const onSale = flag(filters.onSale) || filters.ofertas === 'true'
+    const search = filters.search ? lower(filters.search) : ''
+    const limit = Number(filters.limit) > 0 ? Number(filters.limit) : undefined
+    const found = (await this.allProducts()).filter((product) =>
+      (active === undefined || product.active === active)
+      && (!category || product.category === category || product.categories.includes(category))
+      && (!brand || product.brand === brand)
+      && (!featured || product.featured)
+      && (!onSale || Number(product.discount) > 0)
+      && (!search || [product.name, product.brand, product.description].some((value) => lower(value).includes(search))))
+    return limit ? found.slice(0, limit) : found
   }
 
   async get(id: string) {

@@ -63,6 +63,8 @@ type Plan = {
   updates: Map<string, { updatedAt: Date; variants: any[] | null; stock: number; priceRetail?: number; name?: string }>
   /** Lo que hay que recordar para la próxima vuelta (se guarda solo al actualizar). */
   memory: XubioMemory
+  /** Los productos de la página tal como se leyeron (para no volver a leerlos). */
+  onWeb: Array<{ name: string; sku: string; variants: unknown }>
 }
 
 /**
@@ -329,8 +331,8 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     // Si se parece a uno que ya está (mismo modelo con otro color o talle), no se crea solo: queda en la lista
     // "En Xubio pero no en la web" para que lo sumen a mano a ese producto y no quede la zapatilla repetida.
     const addedNew: string[] = []
-    const onWeb = await this.prisma.product.findMany({ where: { deletedAt: null }, select: { name: true, sku: true, variants: true } })
-    const similar = similarityIndex(onWeb)
+    // Se usan los productos que ya se leyeron para armar el plan: leer la página entera otra vez pesa ~1 MB.
+    const similar = similarityIndex(plan.onWeb)
     for (const group of [...this.notOnWeb.values()]) {
       if (similar(group)) continue
       const outcome = await this.createFromGroup(group, true)
@@ -514,7 +516,7 @@ export class XubioService implements OnModuleInit, OnModuleDestroy {
     lists.xubioNotOnWeb.sort((a, b) => a.name.localeCompare(b.name, 'es'))
 
     summary.pendingWebSales = memory.pendingTotal
-    return { summary, changes, updates, blockedSample, lists, memory: memory.next, xubioNotOnWebSample: notOnWeb.slice(0, 50).map((item: XubioItem) => `${item.code} · ${item.name}`) }
+    return { summary, changes, updates, blockedSample, lists, memory: memory.next, onWeb: products, xubioNotOnWebSample: notOnWeb.slice(0, 50).map((item: XubioItem) => `${item.code} · ${item.name}`) }
   }
 
   /**
