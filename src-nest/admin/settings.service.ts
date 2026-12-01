@@ -29,6 +29,13 @@ function normalizeBrands(value: unknown) {
 
 export const CATALOG_SORTS = ['offers', 'price-desc', 'price-asc', 'featured', 'newest', 'name']
 
+/** El orden se arma en el panel como una lista de reglas ("offers,price-desc,newest"): solo reglas conocidas y sin repetir. */
+export function cleanCatalogSort(value: unknown) {
+  if (typeof value !== 'string') return null
+  const rules = [...new Set(value.split(',').map((rule) => rule.trim()).filter((rule) => CATALOG_SORTS.includes(rule)))]
+  return rules.length ? rules.join(',') : null
+}
+
 const defaultDisciplines = [
   { name: 'Deportes de Equipo', items: ['Futbol', 'Basquet', 'Handball', 'Volley', 'Rugby', 'Hockey'] },
   { name: 'Deportes Indoor', items: ['Gimnasio', 'Fitness y Yoga', 'Gimnasia Ritmica', 'CrossFit'] },
@@ -82,7 +89,8 @@ export class SettingsService {
     if (Array.isArray(body.heroProductIds)) data.heroProductIds = Array.from(new Set(body.heroProductIds.filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length < 60))).slice(0, 3)
 
     // Cómo se ordenan los productos en el catálogo al entrar.
-    if (typeof body.catalogSort === 'string' && CATALOG_SORTS.includes(body.catalogSort)) data.catalogSort = body.catalogSort
+    const catalogSort = cleanCatalogSort(body.catalogSort)
+    if (catalogSort) data.catalogSort = catalogSort
 
     const current = await this.prisma.settings.findFirst()
     if (current) {
