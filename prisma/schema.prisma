@@ -203,6 +203,7 @@ model Settings {
   navigationBrands  Json?
   navigationDisciplines Json?
   heroProductIds    String[] @default([])
+  catalogSort       String   @default("price-desc")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 }

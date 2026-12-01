@@ -27,6 +27,8 @@ function normalizeBrands(value: unknown) {
   return defaultBrands.map((brand) => ({ ...brand, categories: existing.get(brand.name) ?? brand.categories }))
 }
 
+export const CATALOG_SORTS = ['price-desc', 'price-asc', 'featured', 'newest', 'name']
+
 const defaultDisciplines = [
   { name: 'Deportes de Equipo', items: ['Futbol', 'Basquet', 'Handball', 'Volley', 'Rugby', 'Hockey'] },
   { name: 'Deportes Indoor', items: ['Gimnasio', 'Fitness y Yoga', 'Gimnasia Ritmica', 'CrossFit'] },
@@ -78,6 +80,9 @@ export class SettingsService {
     if (Array.isArray(body.navigationDisciplines)) data.navigationDisciplines = body.navigationDisciplines as Prisma.InputJsonValue
     // Productos elegidos para la portada, en orden: el primero va grande y los otros dos abajo.
     if (Array.isArray(body.heroProductIds)) data.heroProductIds = Array.from(new Set(body.heroProductIds.filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length < 60))).slice(0, 3)
+
+    // Cómo se ordenan los productos en el catálogo al entrar.
+    if (typeof body.catalogSort === 'string' && CATALOG_SORTS.includes(body.catalogSort)) data.catalogSort = body.catalogSort
 
     const current = await this.prisma.settings.findFirst()
     if (current) {
