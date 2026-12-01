@@ -27,7 +27,7 @@ function normalizeBrands(value: unknown) {
   return defaultBrands.map((brand) => ({ ...brand, categories: existing.get(brand.name) ?? brand.categories }))
 }
 
-export const CATALOG_SORTS = ['price-desc', 'price-asc', 'featured', 'newest', 'name']
+export const CATALOG_SORTS = ['offers', 'price-desc', 'price-asc', 'featured', 'newest', 'name']
 
 const defaultDisciplines = [
   { name: 'Deportes de Equipo', items: ['Futbol', 'Basquet', 'Handball', 'Volley', 'Rugby', 'Hockey'] },
